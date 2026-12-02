@@ -27,6 +27,7 @@
 
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -39,6 +40,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/ValueRange.h"
@@ -363,6 +365,127 @@ int UpdateConditionInfoPass::applyProducerCreditOverrides(
   return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
+// The producer credit of the join edge of a cross-core chain.
+//
+// A join block is a block that more than one producer block feeds. The chain
+// of the nsa_dkv kernel looks like this:
+//
+//     V1 -> CA -> V2 -> CB
+//              \        ^
+//               \______|
+//
+// The join block is CB: V1 feeds it directly and V2 feeds it after the block
+// in the middle of the chain. The edge of V2 is the join edge, it is the last
+// edge of the chain.
+//
+// The producer credit of the join edge is 1: the producer then runs one round
+// ahead of the consumer instead of two, and the steady state of the pipeline
+// is V1V2V1V2 instead of V1V1V2V2.
+//
+// The edge of the first block of the chain keeps the credit of the depth of
+// its buffer. Lowering it makes the first block wait for the join block,
+// which waits for the last block of the chain, which waits for the first
+// block: a deadlock.
+//
+// The chain is found in the dependency graph of the cross-core edges. The
+// block ids change with the shape and with the data type of the kernel, so
+// they cannot tell the blocks of the chain apart.
+constexpr int kJoinEdgeCredit = 1;
+
+// The length of the longest path of the cross-core edges that ends in a
+// block. A block that no cross-core edge feeds is the first block of a chain
+// and has the depth 0.
+static int getChainDepth(scf::IfOp block, ArrayRef<CrossCoreBlockEdge> edges,
+                         DenseMap<scf::IfOp, int> &depths,
+                         DenseSet<scf::IfOp> &onPath) {
+  auto known = depths.find(block);
+  if (known != depths.end())
+    return known->second;
+
+  // The edges of a pipeline are acyclic. The guard keeps the recursion
+  // finite when they are not.
+  if (!onPath.insert(block).second)
+    return 0;
+
+  int depth = 0;
+  for (const CrossCoreBlockEdge &edge : edges) {
+    if (edge.consumer != block)
+      continue;
+    int producerDepth = getChainDepth(edge.producer, edges, depths, onPath);
+    if (producerDepth + 1 > depth)
+      depth = producerDepth + 1;
+  }
+
+  onPath.erase(block);
+  depths[block] = depth;
+  return depth;
+}
+
+// Lower the producer credit of the join edge of the cross-core chains.
+//
+// The join block is a block that more than one producer block feeds. The
+// producer that consumes cross-core data itself is the last block of the
+// chain, and the edge that links it to the join block is the join edge.
+//
+// The credit of the other edges of the module is left alone: the credit of an
+// edge is the depth of its buffer by default.
+static void
+lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
+  if (edges.empty())
+    return;
+
+  // The blocks that consume the data of the other core. A producer that is
+  // one of them is not the first block of a chain.
+  DenseSet<scf::IfOp> consumers;
+  for (const CrossCoreBlockEdge &edge : edges)
+    consumers.insert(edge.consumer);
+
+  // The edges that feed each block.
+  DenseMap<scf::IfOp, SmallVector<CrossCoreBlockEdge *>> incomingEdges;
+  for (CrossCoreBlockEdge &edge : edges) {
+    if (edge.producer == edge.consumer)
+      continue;
+    incomingEdges[edge.consumer].push_back(&edge);
+  }
+
+  DenseMap<scf::IfOp, int> depths;
+  DenseSet<scf::IfOp> onPath;
+
+  for (auto &entry : incomingEdges) {
+    scf::IfOp joinBlock = entry.first;
+    SmallVectorImpl<CrossCoreBlockEdge *> &incoming = entry.second;
+
+    // A join block is a block that more than one producer block feeds.
+    if (incoming.size() < 2)
+      continue;
+
+    // The join edge is the edge of the last block of the chain: its producer
+    // consumes the data of the other core itself. The depth of a block in
+    // the chain tells the last one from the others.
+    CrossCoreBlockEdge *joinEdge = nullptr;
+    int joinEdgeDepth = -1;
+    for (CrossCoreBlockEdge *edge : incoming) {
+      if (!consumers.contains(edge->producer))
+        continue;
+      int depth = getChainDepth(edge->producer, edges, depths, onPath);
+      if (depth <= joinEdgeDepth)
+        continue;
+      joinEdgeDepth = depth;
+      joinEdge = edge;
+    }
+    if (!joinEdge)
+      continue;
+    if (joinEdge->producerCredit <= kJoinEdgeCredit)
+      continue;
+
+    joinEdge->producerCredit = kJoinEdgeCredit;
+    LDBG("The producer credit of the edge "
+         << getBlockIdOf(joinEdge->producer) << " -> "
+         << getBlockIdOf(joinEdge->consumer) << " is " << kJoinEdgeCredit
+         << ".\n");
+  }
+}
+
 // Build the block level cross-core edges out of the op level dependency map.
 // One dependency group becomes one edge per producer computation block: the
 // edge depth is the number of producer ops of the group living in that block.
@@ -455,10 +578,13 @@ int UpdateConditionInfoPass::buildCrossCoreBlockEdges(ModuleOp module) {
              });
 
   // The producer of an edge may run ahead of its consumer by the credit of
-  // the edge. The credit is the buffer depth of the edge unless the user
-  // overrode it.
+  // the edge. The credit is the buffer depth of the edge unless the shape of
+  // the pipeline or the user says otherwise.
   for (CrossCoreBlockEdge &edge : edges)
     edge.producerCredit = edge.bufferNum;
+
+  // The join edge of the cross-core chains has a credit of its own.
+  lowerJoinEdgeProducerCredit(edges);
 
   // The producer side credit of an edge may be overridden. The override is
   // applied after the sort, so that it does not change the slot assignment.
