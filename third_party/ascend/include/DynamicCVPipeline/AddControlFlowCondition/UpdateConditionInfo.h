@@ -217,6 +217,14 @@ private:
   // info->crossCoreBlockEdges.
   int buildCrossCoreBlockEdges(ModuleOp module);
 
+  // Apply the producer credit overrides of the module to the cross-core
+  // edges. The overrides come from the ssbuffer.producer_credit attribute or
+  // from the TRITON_SSBUFFER_PRODUCER_CREDIT environment variable. Every
+  // override must match an edge of the module and its credit must not be
+  // larger than the depth of the edge.
+  int applyProducerCreditOverrides(ModuleOp module,
+                                    SmallVectorImpl<CrossCoreBlockEdge> &edges);
+
   // Give every computation block taking part in a cross-core dependency a
   // counter slot. Fills info->blockCounterSlots and blockCounterOwners.
   int assignBlockCounterSlots(ModuleOp module);
