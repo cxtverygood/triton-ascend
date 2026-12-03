@@ -428,17 +428,39 @@ lowerJoinEdgeProducerCredit(SmallVectorImpl<CrossCoreBlockEdge> &edges) {
       continue;
 
     // The join edge is the edge of the last block of the chain: its producer
-    // consumes the data of the other core itself.
+    // consumes the data of the other core itself. The producers of the join
+    // block are compared with the depth of the chain that ends in them, the
+    // depth of the join block itself is not part of the comparison.
     CrossCoreBlockEdge *joinEdge = nullptr;
-    int joinEdgeDepth = -1;
+    int joinEdgeProducerDepth = -1;
+    bool ambiguous = false;
     for (CrossCoreBlockEdge *edge : incoming) {
       if (!consumers.contains(edge->producer))
         continue;
-      int depth = getChainDepth(edge->producer, edges, depths, onPath);
-      if (depth <= joinEdgeDepth)
+      int producerDepth = getChainDepth(edge->producer, edges, depths, onPath);
+      if (producerDepth < joinEdgeProducerDepth)
         continue;
-      joinEdgeDepth = depth;
-      joinEdge = edge;
+      if (producerDepth > joinEdgeProducerDepth) {
+        joinEdgeProducerDepth = producerDepth;
+        joinEdge = edge;
+        ambiguous = false;
+      } else {
+        // Another producer has the same depth: the shape does not tell which
+        // one is the tail of the chain.
+        ambiguous = true;
+      }
+    }
+    // Two producers of the same depth are two tails of the chain, the depth
+    // does not tell which one leads the chain. Lowering one of them would
+    // pick an arbitrary edge, the block ids decide which one and they carry
+    // no meaning for the pipeline. The edges keep the credit of their buffer
+    // depth then.
+    if (ambiguous) {
+      LDBG("The block " << getBlockIdOf(joinBlock)
+                        << " has several producers of the depth "
+                        << joinEdgeProducerDepth
+                        << ", no edge of it is a join edge.\n");
+      continue;
     }
     if (!joinEdge)
       continue;
